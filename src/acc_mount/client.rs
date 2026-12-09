@@ -18,6 +18,54 @@ pub struct TokenState {
     pub cas_token: Option<String>,
     pub last_known_refresh_token: Option<String>,
     pub expires_at: Option<SystemTime>,
+    /// Refresh token whose last exchange failed. It is not sent again before
+    /// `next_refresh_attempt`; a different token (e.g. a new one written to the
+    /// token file by accli) is tried at once.
+    pub failed_refresh_token: Option<String>,
+    /// Consecutive transient refresh failures (network errors, 5xx).
+    pub refresh_failures: u32,
+    pub next_refresh_attempt: Option<SystemTime>,
+}
+
+/// Longest wait between refresh attempts after repeated transient failures.
+const MAX_REFRESH_BACKOFF_SECS: u64 = 300;
+/// Wait after the server rejects a refresh token (400/401/403). Usually the token is
+/// dead (rotated elsewhere or expired), but the server also answers 401 on internal
+/// errors, so the same token is still retried, rarely, instead of never.
+const REJECTED_TOKEN_RETRY_SECS: u64 = 300;
+
+impl TokenState {
+    fn is_unexpired(&self) -> bool {
+        self.cas_token.is_some()
+            && self.expires_at.map(|e| e > SystemTime::now()).unwrap_or(false)
+    }
+
+    /// When a refresh cannot or must not be attempted, keep using the current
+    /// token while it is still valid; otherwise fail without contacting the server.
+    fn current_or_err(&self, reason: String) -> Result<TokenState> {
+        if self.is_unexpired() {
+            Ok(self.clone())
+        } else {
+            Err(Error::Xet(reason))
+        }
+    }
+
+    fn record_rejection(&mut self, token: &str) {
+        self.failed_refresh_token = Some(token.to_string());
+        self.next_refresh_attempt =
+            Some(SystemTime::now() + std::time::Duration::from_secs(REJECTED_TOKEN_RETRY_SECS));
+    }
+
+    fn record_transient_failure(&mut self, token: &str) -> u64 {
+        self.failed_refresh_token = Some(token.to_string());
+        self.refresh_failures = self.refresh_failures.saturating_add(1);
+        let delay = 1u64
+            .checked_shl(self.refresh_failures.saturating_sub(1).min(16))
+            .unwrap_or(MAX_REFRESH_BACKOFF_SECS)
+            .min(MAX_REFRESH_BACKOFF_SECS);
+        self.next_refresh_attempt = Some(SystemTime::now() + std::time::Duration::from_secs(delay));
+        delay
+    }
 }
 
 pub struct AccHubClient {
@@ -175,6 +223,9 @@ impl AccHubClient {
             cas_token,
             last_known_refresh_token: initial_token,
             expires_at,
+            failed_refresh_token: None,
+            refresh_failures: 0,
+            next_refresh_attempt: None,
         }));
 
         Ok(Self {
@@ -238,6 +289,21 @@ impl AccHubClient {
                 return Ok(state.clone());
             }
 
+            if state.failed_refresh_token.as_deref() == Some(ref_token.as_str()) {
+                if let Some(next) = state.next_refresh_attempt {
+                    if SystemTime::now() < next {
+                        return state.current_or_err(
+                            "Token refresh failed recently and is waiting before retrying; \
+                             if it keeps failing, run 'accli login' again"
+                                .to_string(),
+                        );
+                    }
+                }
+            } else {
+                // A new token: try it now, with a fresh backoff.
+                state.refresh_failures = 0;
+            }
+
             let url = format!("{}/api/v1/oauth/device/access-token/", self.hub_endpoint);
             
             #[derive(Serialize)]
@@ -252,20 +318,47 @@ impl AccHubClient {
             }
 
             tracing::info!("Rotating Accelerator Refresh Token against {}", url);
-            let resp = self.client.post(&url)
+            let resp = match self.client.post(&url)
                 .json(&RefreshRequest { refresh_token: ref_token.clone() })
                 .send()
                 .await
-                .map_err(|e| Error::Xet(format!("Refresh request failed: {e}")))?;
+            {
+                Ok(resp) => resp,
+                Err(e) => {
+                    let delay = state.record_transient_failure(ref_token);
+                    tracing::warn!("Token refresh request failed, next attempt in {}s: {}", delay, e);
+                    return state.current_or_err(format!("Refresh request failed: {e}"));
+                }
+            };
 
             if !resp.status().is_success() {
                 let status = resp.status();
                 let text = resp.text().await.unwrap_or_default();
-                return Err(Error::Xet(format!("Refresh request failed ({}): {}", status, text)));
+                if matches!(status.as_u16(), 400 | 401 | 403) {
+                    // Usually invalid, expired or already rotated elsewhere: wait long,
+                    // but try a new token from the token file at once.
+                    state.record_rejection(ref_token);
+                    tracing::error!(
+                        "Accelerator rejected the refresh token ({}); retrying in {}s or as soon \
+                         as the token file changes. If this persists, run 'accli login' again.",
+                        status,
+                        REJECTED_TOKEN_RETRY_SECS
+                    );
+                } else {
+                    let delay = state.record_transient_failure(ref_token);
+                    tracing::warn!("Token refresh failed ({}), next attempt in {}s", status, delay);
+                }
+                return state.current_or_err(format!("Refresh request failed ({}): {}", status, text));
             }
 
-            let body: RefreshResponse = resp.json().await
-                .map_err(|e| Error::Xet(format!("Failed to parse refresh JSON: {e}")))?;
+            let body: RefreshResponse = match resp.json().await {
+                Ok(body) => body,
+                Err(e) => {
+                    let delay = state.record_transient_failure(ref_token);
+                    tracing::warn!("Failed to parse refresh response, next attempt in {}s: {}", delay, e);
+                    return state.current_or_err(format!("Failed to parse refresh JSON: {e}"));
+                }
+            };
 
             if let Some(ref path) = self.token_file {
                 if let Err(e) = write_token_to_file(path, &body.refresh_token).await {
@@ -278,7 +371,10 @@ impl AccHubClient {
             state.cas_token = Some(cas_token);
             state.last_known_refresh_token = Some(body.refresh_token);
             state.expires_at = Some(SystemTime::now() + std::time::Duration::from_secs(2700));
-            
+            state.refresh_failures = 0;
+            state.next_refresh_attempt = None;
+            state.failed_refresh_token = None;
+
             return Ok(state.clone());
         }
 
