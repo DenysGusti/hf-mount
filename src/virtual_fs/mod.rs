@@ -1369,7 +1369,7 @@ impl VirtualFs {
     /// Open a local file as read-only and return the file handle.
     fn open_local_readonly(&self, ino: u64, path: &PathBuf) -> VirtualFsResult<u64> {
         match File::open(path) {
-            Ok(file) => self.install_local_handle(ino, Arc::new(file), false),
+            Ok(file) => self.install_local_handle(ino, Arc::new(file), false, false),
             Err(e) => {
                 error!("Failed to open file {:?}: {}", path, e);
                 Err(libc::EIO)
@@ -1380,17 +1380,28 @@ impl VirtualFs {
     /// Register an already-opened `File` as a read-only `OpenFile::Local`
     /// handle. Used by the file_cache fast-path so the read fd stays alive
     /// even if eviction unlinks the on-disk copy after the open.
-    fn install_local_handle(&self, ino: u64, file: Arc<File>, writable: bool) -> VirtualFsResult<u64> {
+    fn install_local_handle(
+        &self,
+        ino: u64,
+        file: Arc<File>,
+        writable: bool,
+        from_file_cache: bool,
+    ) -> VirtualFsResult<u64> {
         let file_handle = self.alloc_file_handle();
         {
             let inodes = self.inode_table.read().expect("inodes poisoned");
             inodes.bump_open_handles(ino);
             inodes.touch(ino);
         }
-        self.open_files
-            .write()
-            .expect("open_files poisoned")
-            .insert(file_handle, OpenFile::Local { ino, file, writable });
+        self.open_files.write().expect("open_files poisoned").insert(
+            file_handle,
+            OpenFile::Local {
+                ino,
+                file,
+                writable,
+                from_file_cache,
+            },
+        );
         Ok(file_handle)
     }
 
@@ -2105,7 +2116,7 @@ impl VirtualFs {
             }
         }
 
-        self.install_local_handle(ino, Arc::new(file), true)
+        self.install_local_handle(ino, Arc::new(file), true, false)
     }
 
     /// Simple streaming write: truncate existing file and set up a new streaming writer.
@@ -2199,7 +2210,7 @@ impl VirtualFs {
                         error!("Failed to open local backing file {:?}: {}", fe.full_path, e);
                         libc::EIO
                     })?;
-                return self.install_local_handle(ino, Arc::new(file), false);
+                return self.install_local_handle(ino, Arc::new(file), false, false);
             }
             error!("Dirty overlay file ino={} has missing local backing file", ino);
             return Err(libc::EIO);
@@ -2239,7 +2250,7 @@ impl VirtualFs {
             _ if !fe.xet_hash.is_empty() => {
                 if let Some(fc) = &self.file_cache {
                     if let Some(file) = fc.try_open(&fe.xet_hash).await {
-                        return self.install_local_handle(ino, file, false);
+                        return self.install_local_handle(ino, file, false, true);
                     }
                     self.spawn_populate_file_cache(fe.xet_hash.clone(), fe.size);
                 }
@@ -2316,7 +2327,9 @@ impl VirtualFs {
         let read_target = {
             let files = self.open_files.read().expect("open_files poisoned");
             match files.get(&file_handle) {
-                Some(OpenFile::Local { file, .. }) => ReadTarget::LocalFd(file.clone()),
+                Some(OpenFile::Local {
+                    file, from_file_cache, ..
+                }) => ReadTarget::LocalFd(file.clone(), *from_file_cache),
                 Some(OpenFile::Lazy { reader, .. }) => ReadTarget::Remote(reader.clone()),
                 // write-only, not readable
                 Some(OpenFile::Streaming { .. }) => return Err(libc::EBADF), // write-only, not readable
@@ -2325,10 +2338,13 @@ impl VirtualFs {
         };
 
         match read_target {
-            ReadTarget::LocalFd(file) => {
+            ReadTarget::LocalFd(file, from_file_cache) => {
                 let mut buf = BytesMut::zeroed(size as usize);
                 match read_at(&file, &mut buf, offset) {
                     Ok(n) => {
+                        if from_file_cache && let Some(fc) = &self.file_cache {
+                            fc.stats.served(n as u64);
+                        }
                         buf.truncate(n);
                         let eof = (n as u32) < size;
                         Ok((buf.freeze(), eof))
@@ -2368,6 +2384,7 @@ impl VirtualFs {
                     ino,
                     file,
                     writable: true,
+                    ..
                 }) => WriteTarget::Local {
                     file: file.clone(),
                     ino: *ino,
@@ -2929,6 +2946,7 @@ impl VirtualFs {
                             ino,
                             file: Arc::new(file),
                             writable: true,
+                            from_file_cache: false,
                         },
                     );
 
@@ -4390,8 +4408,14 @@ fn channel_is_terminal(channel: &StreamingChannel) -> bool {
 
 /// An open file handle — either a local fd, lazy remote reference, or streaming writer.
 enum OpenFile {
-    /// Local file (staging for writes, or dirty reads).
-    Local { ino: u64, file: Arc<File>, writable: bool },
+    /// Local file (staging for writes, dirty reads, or the whole-file cache).
+    Local {
+        ino: u64,
+        file: Arc<File>,
+        writable: bool,
+        /// Opened from the whole-file cache: reads count as cache hit bytes.
+        from_file_cache: bool,
+    },
     /// Lazy remote: data fetched on demand, with read-ahead.
     Lazy { ino: u64, reader: Arc<RemoteReader> },
     /// Streaming append-only writer (default write mode).
@@ -4473,7 +4497,8 @@ async fn streaming_worker(
 /// What to do in read() after releasing the open_files lock.
 enum ReadTarget {
     /// Hold an Arc<File> so the FD stays alive even if release() runs concurrently.
-    LocalFd(Arc<File>),
+    /// The flag is set for handles opened from the whole-file cache.
+    LocalFd(Arc<File>, bool),
     Remote(Arc<RemoteReader>),
 }
 
