@@ -157,7 +157,8 @@ fn resolve_symlink_components(base_components: &[String], target: &str) -> Vec<S
 /// Compute the deterministic Windows Named Event name used to signal graceful unmount
 /// when running detached without a console (`Local\hf_mount_winfsp_<TAG>_stop`).
 pub fn stop_event_name_for_mount(mount_str: &str) -> String {
-    let trimmed = mount_str.trim().trim_end_matches(['\\', '/']);
+    let normalized = mount_str.trim().replace('/', "\\");
+    let trimmed = normalized.trim_end_matches('\\');
     let tag: String = if trimmed.len() == 2
         && trimmed.as_bytes()[0].is_ascii_alphabetic()
         && trimmed.as_bytes()[1] == b':'
@@ -243,6 +244,26 @@ impl WinFspAdapter {
             .unwrap_or_default()
     }
 
+    /// Case-insensitive component lookup: tries exact match first (O(1)), then falls back to
+    /// scanning `readdir(parent)` for a case-insensitive match and returns `(actual_name, attr)`.
+    fn lookup_component(&self, parent: u64, name: &str) -> std::result::Result<(String, VirtualFsAttr), i32> {
+        match self.runtime.block_on(self.virtual_fs.lookup(parent, name)) {
+            Ok(attr) => Ok((name.to_string(), attr)),
+            Err(libc::ENOENT) => {
+                let entries = self.runtime.block_on(self.virtual_fs.readdir(parent))?;
+                let needle = name.to_lowercase();
+                for entry in entries {
+                    if entry.name != "." && entry.name != ".." && entry.name.to_lowercase() == needle {
+                        let attr = self.runtime.block_on(self.virtual_fs.lookup(parent, &entry.name))?;
+                        return Ok((entry.name, attr));
+                    }
+                }
+                Err(libc::ENOENT)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Resolve a path to `(parent_ino, attr)`, following symlinks up to [`MAX_SYMLINK_DEPTH`].
     /// Root `\` returns `(1, root_attr)`.
     fn resolve_path(&self, components: &[String]) -> FspResult<(u64, VirtualFsAttr)> {
@@ -260,8 +281,8 @@ impl WinFspAdapter {
         let mut parent = 1u64;
         let last_idx = components.len() - 1;
         for (idx, comp) in components.iter().enumerate() {
-            match self.runtime.block_on(self.virtual_fs.lookup(parent, comp)) {
-                Ok(attr) => {
+            match self.lookup_component(parent, comp) {
+                Ok((_actual_name, attr)) => {
                     if attr.kind == InodeKind::Symlink {
                         let target = self
                             .virtual_fs
@@ -303,10 +324,7 @@ impl WinFspAdapter {
             return Ok((1, root, false));
         }
         let (p_ino, leaf) = self.resolve_parent(comps)?;
-        let entry_attr = self
-            .runtime
-            .block_on(self.virtual_fs.lookup(p_ino, &leaf))
-            .map_err(errno_to_fsp)?;
+        let (_actual_name, entry_attr) = self.lookup_component(p_ino, &leaf).map_err(errno_to_fsp)?;
         if entry_attr.kind == InodeKind::Symlink {
             let resolved_attr = match self.virtual_fs.readlink(entry_attr.ino) {
                 Ok(target) => {
@@ -756,18 +774,27 @@ impl FileSystemContext for WinFspAdapter {
         if self.read_only {
             return Err(nt_err(STATUS_MEDIA_WRITE_PROTECTED));
         }
-        // With `case_sensitive_search(true)`, WinFsp passes exact-case `file_name`.
         let old_comps = split_win_path(file_name);
         let new_comps = split_win_path(new_file_name);
-        let (old_parent, old_name) = self.resolve_parent(&old_comps)?;
+        let (old_parent, old_name_raw) = self.resolve_parent(&old_comps)?;
+        let (old_name, _) = self.lookup_component(old_parent, &old_name_raw).map_err(errno_to_fsp)?;
         let (new_parent, new_name) = self.resolve_parent(&new_comps)?;
 
-        if let Ok(target_attr) = self.runtime.block_on(self.virtual_fs.lookup(new_parent, &new_name)) {
-            if target_attr.kind == InodeKind::Directory {
-                return Err(nt_err(STATUS_ACCESS_DENIED));
-            }
-            if !replace_if_exists {
-                return Err(nt_err(STATUS_OBJECT_NAME_COLLISION));
+        let mut same_entry_case_rename = false;
+        if let Ok((existing_name, target_attr)) = self.lookup_component(new_parent, &new_name) {
+            if target_attr.ino == context.ino && old_parent == new_parent {
+                same_entry_case_rename = true;
+            } else {
+                if target_attr.kind == InodeKind::Directory {
+                    return Err(nt_err(STATUS_ACCESS_DENIED));
+                }
+                if !replace_if_exists {
+                    return Err(nt_err(STATUS_OBJECT_NAME_COLLISION));
+                }
+                // If replacing an existing file that differs only in case, remove it or rename over its exact name.
+                if existing_name != new_name {
+                    let _ = self.runtime.block_on(self.virtual_fs.unlink(new_parent, &existing_name));
+                }
             }
         }
 
@@ -777,7 +804,7 @@ impl FileSystemContext for WinFspAdapter {
                 &old_name,
                 new_parent,
                 &new_name,
-                !replace_if_exists,
+                !replace_if_exists && !same_entry_case_rename,
             ))
             .map_err(errno_to_fsp)?;
         context.parent_ino.store(new_parent, Ordering::Release);
@@ -833,7 +860,11 @@ impl FileSystemContext for WinFspAdapter {
             let comps = file_name
                 .map(split_win_path)
                 .unwrap_or_else(|| context.components.read().map(|c| c.clone()).unwrap_or_default());
-            if let Ok((parent_ino, leaf)) = self.resolve_parent(&comps) {
+            if let Ok((parent_ino, leaf_raw)) = self.resolve_parent(&comps) {
+                let leaf = self
+                    .lookup_component(parent_ino, &leaf_raw)
+                    .map(|(actual, _)| actual)
+                    .unwrap_or(leaf_raw);
                 let res = if context.is_dir && !context.is_symlink {
                     self.runtime.block_on(self.virtual_fs.rmdir(parent_ino, &leaf))
                 } else {
@@ -954,7 +985,7 @@ pub fn mount_winfsp(
         .sector_size(SECTOR_SIZE as u16)
         .sectors_per_allocation_unit(1)
         .max_component_length(255)
-        .case_sensitive_search(true)
+        .case_sensitive_search(false)
         .case_preserved_names(true)
         .unicode_on_disk(true)
         .persistent_acls(false)
@@ -976,12 +1007,24 @@ pub fn mount_winfsp(
 
     // Create & reset the Named Stop Event AFTER host.start() succeeds (so callers can use it
     // as a readiness signal) and BEFORE notify_ready() (so an immediate stop is never lost).
-    let stop_event_name = stop_event_name_for_mount(&mount_str);
-    let stop_event_handle = spawn_named_stop_event_listener(
+    // If creating the event fails, tear down the running filesystem cleanly before returning.
+    let stop_event_name = std::env::var("HF_MOUNT_STOP_EVENT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| stop_event_name_for_mount(&mount_str));
+    let stop_event_handle = match spawn_named_stop_event_listener(
         stop_event_name.clone(),
         shutdown_pair.clone(),
         setup.virtual_fs.clone(),
-    )?;
+    ) {
+        Ok(h) => h,
+        Err(e) => {
+            host.unmount();
+            host.stop();
+            setup.virtual_fs.shutdown();
+            return Err(e);
+        }
+    };
 
     info!(
         "WinFsp filesystem mounted at {} (read_only={}, stop_event={})",
@@ -1044,9 +1087,13 @@ mod tests {
     }
 
     #[test]
-    fn stop_event_name_is_deterministic_for_drives() {
+    fn stop_event_name_is_deterministic_for_drives_and_slashes() {
         assert_eq!(stop_event_name_for_mount("W:"), "Local\\hf_mount_winfsp_W_stop");
         assert_eq!(stop_event_name_for_mount("w:\\"), "Local\\hf_mount_winfsp_W_stop");
+        assert_eq!(
+            stop_event_name_for_mount("C:/mnt/acc/"),
+            stop_event_name_for_mount(r"C:\mnt\acc")
+        );
     }
 
     #[test]

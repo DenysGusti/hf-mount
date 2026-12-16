@@ -689,6 +689,9 @@ pub fn build_with_runtime(
     // held by OverlayBacking so overlay-local filesystem ops can stay rooted
     // at the covered directory after mount.
     let overlay_fd = if options.overlay {
+        if cfg!(windows) && !is_nfs {
+            panic!("--overlay is not supported with the Windows WinFsp backend (WinFsp requires a drive letter or non-existent folder)");
+        }
         std::fs::create_dir_all(&mount_point)
             .unwrap_or_else(|e| panic!("Failed to create mount point {:?} for overlay: {e}", mount_point));
         Some(
@@ -818,11 +821,9 @@ pub fn build_with_runtime(
             flush_shutdown_timeout: std::time::Duration::from_millis(options.flush_shutdown_timeout_ms),
             read_fetch_timeout: std::time::Duration::from_millis(options.read_fetch_timeout_ms),
             read_ahead_bytes: options.read_ahead_mb * 1_048_576,
-            // NFS clients use inode numbers as stable file IDs; evicting an
-            // inode the client still holds would surface as NFS3ERR_STALE on
-            // its next RPC. The eviction safety hooks (forget / inval_entry)
-            // only exist on the FUSE side, so force the limit off here.
-            inode_soft_limit: if is_nfs { 0 } else { options.inode_soft_limit },
+            // NFS and Windows WinFsp clients hold inode numbers across open handles without
+            // FUSE's forget / inval_entry eviction hooks, so force inode eviction off here.
+            inode_soft_limit: if is_nfs || cfg!(windows) { 0 } else { options.inode_soft_limit },
             lru_sweep_interval: std::time::Duration::from_millis(options.lru_sweep_interval_ms),
         },
     );
