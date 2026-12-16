@@ -275,8 +275,14 @@ jobs:
       - name: Install WinFsp
         shell: pwsh
         run: |
-          curl.exe -fsSL -o "$env:TEMP\winfsp.msi" "https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi"
-          $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList "/i `"$env:TEMP\winfsp.msi`" /qn ADDLOCAL=ALL /norestart"
+          $msi = "$env:TEMP\winfsp.msi"
+          $expectedSha256 = "36CE01F9EEDBBE6842B7FB4BEDC79D7D4F71983E8ACEB6877B46A07B331C7E19"
+          curl.exe -fsSL -o $msi "https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi"
+          $actualSha256 = (Get-FileHash $msi -Algorithm SHA256).Hash.ToUpperInvariant()
+          if ($actualSha256 -ne $expectedSha256) {
+            throw "WinFsp MSI SHA256 mismatch: expected $expectedSha256, got $actualSha256"
+          }
+          $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList "/i `"$msi`" /qn ADDLOCAL=ALL /norestart"
           if ($p.ExitCode -ne 0) { throw "WinFsp MSI install failed with exit code $($p.ExitCode)" }
 
       - name: Build

@@ -5,22 +5,24 @@
 //! Tasks, and cross-session drive-mapping hacks.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tracing::{debug, info, warn};
 use windows::Win32::Foundation::{
-    NTSTATUS, STATUS_ACCESS_DENIED, STATUS_DIRECTORY_NOT_EMPTY, STATUS_DISK_FULL,
-    STATUS_END_OF_FILE, STATUS_FILE_IS_A_DIRECTORY, STATUS_INSUFFICIENT_RESOURCES,
-    STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_MEDIA_WRITE_PROTECTED,
-    STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND,
-    STATUS_OBJECT_PATH_NOT_FOUND, STATUS_UNSUCCESSFUL,
+    CloseHandle, HANDLE, NTSTATUS, STATUS_ACCESS_DENIED, STATUS_DIRECTORY_NOT_EMPTY,
+    STATUS_DISK_FULL, STATUS_END_OF_FILE, STATUS_FILE_IS_A_DIRECTORY,
+    STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER,
+    STATUS_MEDIA_WRITE_PROTECTED, STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_COLLISION,
+    STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND, STATUS_UNSUCCESSFUL,
 };
 use windows::Win32::Storage::FileSystem::{
     FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
     FILE_WRITE_DATA,
 };
+use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+use windows::core::HSTRING;
 use winfsp::constants::FspCleanupFlags;
 use winfsp::filesystem::{
     DirBuffer, DirInfo, DirMarker, FileInfo, FileSecurity, FileSystemContext, OpenFileInfo,
@@ -43,6 +45,8 @@ const VIRTUAL_FREE_SIZE: u64 = 512 * 1024 * 1024 * 1024; // 512 GiB
 /// NT CreateOptions flags (`wdm.h`).
 const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
 const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
+/// Maximum symlink dereference depth to prevent cycles.
+const MAX_SYMLINK_DEPTH: usize = 8;
 
 fn system_time_to_filetime(t: SystemTime) -> u64 {
     match t.duration_since(UNIX_EPOCH) {
@@ -131,16 +135,61 @@ fn split_win_path(file_name: &U16CStr) -> Vec<String> {
         .collect()
 }
 
+/// Apply a symlink target string relative to `base_components` (or root if target starts with `/`).
+fn resolve_symlink_components(base_components: &[String], target: &str) -> Vec<String> {
+    let mut out: Vec<String> = if target.starts_with('/') || target.starts_with('\\') {
+        Vec::new()
+    } else {
+        base_components.to_vec()
+    };
+    for part in target.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            seg => out.push(seg.to_string()),
+        }
+    }
+    out
+}
+
+/// Compute the deterministic Windows Named Event name used to signal graceful unmount
+/// when running detached without a console (`Local\hf_mount_winfsp_<TAG>_stop`).
+pub fn stop_event_name_for_mount(mount_str: &str) -> String {
+    let trimmed = mount_str.trim().trim_end_matches(['\\', '/']);
+    let tag: String = if trimmed.len() == 2
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+    {
+        trimmed[..1].to_ascii_uppercase()
+    } else {
+        let mut h: u32 = 0x811C_9DC5;
+        for b in trimmed.to_ascii_lowercase().as_bytes() {
+            h = (h ^ (*b as u32)).wrapping_mul(0x0100_0193);
+        }
+        format!("{h:08x}")
+    };
+    format!("Local\\hf_mount_winfsp_{tag}_stop")
+}
+
+#[derive(Clone, Copy)]
+struct OpenHandle {
+    fh: u64,
+    writable: bool,
+}
+
 /// Per-open handle state held by WinFsp.
 pub struct WinFspFileContext {
     ino: u64,
-    parent_ino: u64,
+    parent_ino: AtomicU64,
     is_dir: bool,
-    /// Lazily opened `VirtualFs` file handle (opened on first read/write or on create).
-    fh: Mutex<Option<u64>>,
-    writable: AtomicBool,
-    delete_on_close: AtomicBool,
-    /// Current path components (updated on rename so `cleanup` delete uses the latest name).
+    /// Lazily opened `VirtualFs` file handle guarded by an `RwLock`:
+    /// - Shared read lock is held for the entire duration of `read()`, `write()`, and `flush()`
+    ///   so the handle can never be released concurrently while another thread is using it.
+    /// - Exclusive write lock is taken only when opening, upgrading to writable, overwriting, or closing.
+    fh: RwLock<Option<OpenHandle>>,
+    /// Fallback path components (updated on rename) used only if `cleanup` receives `file_name == None`.
     components: RwLock<Vec<String>>,
     dir_buffer: DirBuffer,
 }
@@ -150,6 +199,9 @@ pub struct WinFspAdapter {
     virtual_fs: Arc<VirtualFs>,
     read_only: bool,
     volume_label: String,
+    /// Serializes `write_to_eof` (`getattr` + `write`) across concurrent handles so
+    /// simultaneous appends never compute the same EOF offset and overwrite each other.
+    append_lock: Mutex<()>,
 }
 
 impl WinFspAdapter {
@@ -164,11 +216,20 @@ impl WinFspAdapter {
             virtual_fs,
             read_only,
             volume_label,
+            append_lock: Mutex::new(()),
         }
     }
 
-    /// Resolve a path to `(parent_ino, attr)`. Root `\` returns `(1, root_attr)`.
+    /// Resolve a path to `(parent_ino, attr)`, following symlinks up to [`MAX_SYMLINK_DEPTH`].
+    /// Root `\` returns `(1, root_attr)`.
     fn resolve_path(&self, components: &[String]) -> FspResult<(u64, VirtualFsAttr)> {
+        self.resolve_path_depth(components, 0)
+    }
+
+    fn resolve_path_depth(&self, components: &[String], depth: usize) -> FspResult<(u64, VirtualFsAttr)> {
+        if depth > MAX_SYMLINK_DEPTH {
+            return Err(nt_err(STATUS_OBJECT_PATH_NOT_FOUND));
+        }
         if components.is_empty() {
             let attr = self.virtual_fs.getattr(1).map_err(errno_to_fsp)?;
             return Ok((1, attr));
@@ -178,6 +239,15 @@ impl WinFspAdapter {
         for (idx, comp) in components.iter().enumerate() {
             match self.runtime.block_on(self.virtual_fs.lookup(parent, comp)) {
                 Ok(attr) => {
+                    if attr.kind == InodeKind::Symlink {
+                        let target = self
+                            .virtual_fs
+                            .readlink(attr.ino)
+                            .map_err(errno_to_fsp)?;
+                        let mut resolved = resolve_symlink_components(&components[..idx], &target);
+                        resolved.extend_from_slice(&components[idx + 1..]);
+                        return self.resolve_path_depth(&resolved, depth + 1);
+                    }
                     if idx == last_idx {
                         return Ok((parent, attr));
                     }
@@ -211,27 +281,45 @@ impl WinFspAdapter {
         Ok((parent_attr.ino, leaf.clone()))
     }
 
-    /// Ensure a `VirtualFs` file handle is open on `ctx`, upgrading to writable if needed.
-    fn ensure_open_handle(&self, ctx: &WinFspFileContext, need_write: bool) -> FspResult<u64> {
+    /// Execute `op(fh)` while holding a shared read lock on `ctx.fh`, lazily opening
+    /// (or upgrading to writable) under an exclusive write lock first if needed.
+    /// Holding the read lock across `op` prevents any concurrent `overwrite`, upgrade,
+    /// or `close` from releasing `fh` while it is in use.
+    fn with_open_handle<R>(
+        &self,
+        ctx: &WinFspFileContext,
+        need_write: bool,
+        op: impl FnOnce(u64) -> FspResult<R>,
+    ) -> FspResult<R> {
         if need_write && self.read_only {
             return Err(nt_err(STATUS_MEDIA_WRITE_PROTECTED));
         }
-        let mut guard = ctx.fh.lock().expect("fh mutex poisoned");
-        if let Some(fh) = *guard {
-            if !need_write || ctx.writable.load(Ordering::Acquire) {
-                return Ok(fh);
+        loop {
+            {
+                let guard = ctx.fh.read().expect("fh rwlock poisoned");
+                if let Some(h) = *guard {
+                    if !need_write || h.writable {
+                        return op(h.fh);
+                    }
+                }
             }
-            // Upgrade read-only handle to writable.
-            let _ = self.runtime.block_on(self.virtual_fs.release(fh));
-            *guard = None;
+            // Need to open or upgrade under exclusive write lock (waits for in-flight reads/writes).
+            let mut guard = ctx.fh.write().expect("fh rwlock poisoned");
+            let already_ok = matches!(*guard, Some(h) if !need_write || h.writable);
+            if !already_ok {
+                if let Some(old) = guard.take() {
+                    let _ = self.runtime.block_on(self.virtual_fs.release(old.fh));
+                }
+                let fh = self
+                    .runtime
+                    .block_on(self.virtual_fs.open(ctx.ino, need_write, false, None))
+                    .map_err(errno_to_fsp)?;
+                *guard = Some(OpenHandle {
+                    fh,
+                    writable: need_write,
+                });
+            }
         }
-        let fh = self
-            .runtime
-            .block_on(self.virtual_fs.open(ctx.ino, need_write, false, None))
-            .map_err(errno_to_fsp)?;
-        ctx.writable.store(need_write, Ordering::Release);
-        *guard = Some(fh);
-        Ok(fh)
     }
 }
 
@@ -286,16 +374,14 @@ impl FileSystemContext for WinFspAdapter {
             return Err(nt_err(STATUS_FILE_IS_A_DIRECTORY));
         }
 
-        let wants_write = (granted_access & (FILE_WRITE_DATA.0 | FILE_APPEND_DATA.0)) != 0;
+        let _wants_write = (granted_access & (FILE_WRITE_DATA.0 | FILE_APPEND_DATA.0)) != 0;
         fill_file_info(file_info.as_mut(), &attr, self.read_only);
 
         Ok(WinFspFileContext {
             ino: attr.ino,
-            parent_ino,
+            parent_ino: AtomicU64::new(parent_ino),
             is_dir,
-            fh: Mutex::new(None),
-            writable: AtomicBool::new(wants_write && !self.read_only),
-            delete_on_close: AtomicBool::new(false),
+            fh: RwLock::new(None),
             components: RwLock::new(comps),
             dir_buffer: DirBuffer::new(),
         })
@@ -329,11 +415,9 @@ impl FileSystemContext for WinFspAdapter {
             fill_file_info(file_info.as_mut(), &attr, self.read_only);
             Ok(WinFspFileContext {
                 ino: attr.ino,
-                parent_ino,
+                parent_ino: AtomicU64::new(parent_ino),
                 is_dir: true,
-                fh: Mutex::new(None),
-                writable: AtomicBool::new(false),
-                delete_on_close: AtomicBool::new(false),
+                fh: RwLock::new(None),
                 components: RwLock::new(comps),
                 dir_buffer: DirBuffer::new(),
             })
@@ -345,11 +429,9 @@ impl FileSystemContext for WinFspAdapter {
             fill_file_info(file_info.as_mut(), &attr, self.read_only);
             Ok(WinFspFileContext {
                 ino: attr.ino,
-                parent_ino,
+                parent_ino: AtomicU64::new(parent_ino),
                 is_dir: false,
-                fh: Mutex::new(Some(fh)),
-                writable: AtomicBool::new(true),
-                delete_on_close: AtomicBool::new(false),
+                fh: RwLock::new(Some(OpenHandle { fh, writable: true })),
                 components: RwLock::new(comps),
                 dir_buffer: DirBuffer::new(),
             })
@@ -371,16 +453,16 @@ impl FileSystemContext for WinFspAdapter {
         if context.is_dir {
             return Err(nt_err(STATUS_FILE_IS_A_DIRECTORY));
         }
-        let mut guard = context.fh.lock().expect("fh mutex poisoned");
-        if let Some(old_fh) = guard.take() {
-            let _ = self.runtime.block_on(self.virtual_fs.release(old_fh));
+        // Exclusive write lock ensures no concurrent read/write is using the old handle.
+        let mut guard = context.fh.write().expect("fh rwlock poisoned");
+        if let Some(old) = guard.take() {
+            let _ = self.runtime.block_on(self.virtual_fs.release(old.fh));
         }
         let fh = self
             .runtime
             .block_on(self.virtual_fs.open(context.ino, true, true, None))
             .map_err(errno_to_fsp)?;
-        context.writable.store(true, Ordering::Release);
-        *guard = Some(fh);
+        *guard = Some(OpenHandle { fh, writable: true });
         drop(guard);
 
         let attr = self.virtual_fs.getattr(context.ino).map_err(errno_to_fsp)?;
@@ -401,18 +483,19 @@ impl FileSystemContext for WinFspAdapter {
         if buffer.is_empty() {
             return Ok(0);
         }
-        let fh = self.ensure_open_handle(context, false)?;
         let size = buffer.len().min(u32::MAX as usize) as u32;
-        let (bytes, _eof) = self
-            .runtime
-            .block_on(self.virtual_fs.read(fh, offset, size))
-            .map_err(errno_to_fsp)?;
-        if bytes.is_empty() {
-            return Err(nt_err(STATUS_END_OF_FILE));
-        }
-        let n = bytes.len().min(buffer.len());
-        buffer[..n].copy_from_slice(&bytes[..n]);
-        Ok(n as u32)
+        self.with_open_handle(context, false, |fh| {
+            let (bytes, _eof) = self
+                .runtime
+                .block_on(self.virtual_fs.read(fh, offset, size))
+                .map_err(errno_to_fsp)?;
+            if bytes.is_empty() {
+                return Err(nt_err(STATUS_END_OF_FILE));
+            }
+            let n = bytes.len().min(buffer.len());
+            buffer[..n].copy_from_slice(&bytes[..n]);
+            Ok(n as u32)
+        })
     }
 
     fn write(
@@ -430,40 +513,48 @@ impl FileSystemContext for WinFspAdapter {
         if context.is_dir {
             return Err(nt_err(STATUS_FILE_IS_A_DIRECTORY));
         }
-        let fh = self.ensure_open_handle(context, true)?;
-        let cur_attr = self.virtual_fs.getattr(context.ino).map_err(errno_to_fsp)?;
-        let write_offset = if write_to_eof { cur_attr.size } else { offset };
+        self.with_open_handle(context, true, |fh| {
+            let _append_guard = if write_to_eof {
+                Some(self.append_lock.lock().expect("append_lock poisoned"))
+            } else {
+                None
+            };
+            let cur_attr = self.virtual_fs.getattr(context.ino).map_err(errno_to_fsp)?;
+            let write_offset = if write_to_eof { cur_attr.size } else { offset };
 
-        let slice = if constrained_io {
-            if write_offset >= cur_attr.size {
-                fill_file_info(file_info, &cur_attr, self.read_only);
-                return Ok(0);
-            }
-            let max_len = (cur_attr.size - write_offset).min(buffer.len() as u64) as usize;
-            &buffer[..max_len]
-        } else {
-            buffer
-        };
+            let slice = if constrained_io {
+                if write_offset >= cur_attr.size {
+                    fill_file_info(file_info, &cur_attr, self.read_only);
+                    return Ok(0);
+                }
+                let max_len = (cur_attr.size - write_offset).min(buffer.len() as u64) as usize;
+                &buffer[..max_len]
+            } else {
+                buffer
+            };
 
-        let written = self
-            .virtual_fs
-            .write(context.ino, fh, write_offset, slice)
-            .map_err(errno_to_fsp)?;
-        let attr = self.virtual_fs.getattr(context.ino).map_err(errno_to_fsp)?;
-        fill_file_info(file_info, &attr, self.read_only);
-        Ok(written)
+            let written = self
+                .virtual_fs
+                .write(context.ino, fh, write_offset, slice)
+                .map_err(errno_to_fsp)?;
+            let attr = self.virtual_fs.getattr(context.ino).map_err(errno_to_fsp)?;
+            fill_file_info(file_info, &attr, self.read_only);
+            Ok(written)
+        })
     }
 
     fn flush(&self, context: Option<&Self::FileContext>, file_info: &mut FileInfo) -> FspResult<()> {
         let Some(ctx) = context else {
             return Ok(());
         };
-        if !ctx.is_dir && ctx.writable.load(Ordering::Acquire) {
-            let fh_opt = *ctx.fh.lock().expect("fh mutex poisoned");
-            if let Some(fh) = fh_opt {
-                self.runtime
-                    .block_on(self.virtual_fs.flush(ctx.ino, fh, None))
-                    .map_err(errno_to_fsp)?;
+        if !ctx.is_dir {
+            let guard = ctx.fh.read().expect("fh rwlock poisoned");
+            if let Some(h) = *guard {
+                if h.writable {
+                    self.runtime
+                        .block_on(self.virtual_fs.flush(ctx.ino, h.fh, None))
+                        .map_err(errno_to_fsp)?;
+                }
             }
         }
         let attr = self.virtual_fs.getattr(ctx.ino).map_err(errno_to_fsp)?;
@@ -550,7 +641,8 @@ impl FileSystemContext for WinFspAdapter {
                         let _ = lock.write(&mut dir_info);
                     }
                 }
-                if let Ok(parent_attr) = self.virtual_fs.getattr(context.parent_ino) {
+                let parent_ino = context.parent_ino.load(Ordering::Acquire);
+                if let Ok(parent_attr) = self.virtual_fs.getattr(parent_ino) {
                     dir_info.reset();
                     fill_file_info(dir_info.file_info_mut(), &parent_attr, self.read_only);
                     if dir_info.set_name("..").is_ok() {
@@ -563,20 +655,32 @@ impl FileSystemContext for WinFspAdapter {
                 .runtime
                 .block_on(self.virtual_fs.readdir(context.ino))
                 .map_err(errno_to_fsp)?;
+            let parent_comps = context.components.read().map(|c| c.clone()).unwrap_or_default();
             for entry in entries {
                 if entry.name == "." || entry.name == ".." {
                     continue;
                 }
-                let attr = match self.virtual_fs.getattr(entry.ino) {
+                let mut attr = match self.virtual_fs.getattr(entry.ino) {
                     Ok(a) => a,
-                    Err(_) => continue,
+                    Err(_) => match self.runtime.block_on(self.virtual_fs.lookup(context.ino, &entry.name)) {
+                        Ok(a) => a,
+                        Err(_) => continue,
+                    },
                 };
+                // Resolve symlinks to their target attributes when possible so Explorer/dir
+                // show accurate type and size.
+                if attr.kind == InodeKind::Symlink {
+                    if let Ok(target) = self.virtual_fs.readlink(attr.ino) {
+                        let target_comps = resolve_symlink_components(&parent_comps, &target);
+                        if let Ok((_, resolved_attr)) = self.resolve_path(&target_comps) {
+                            attr = resolved_attr;
+                        }
+                    }
+                }
                 dir_info.reset();
                 fill_file_info(dir_info.file_info_mut(), &attr, self.read_only);
-                if dir_info.set_name(&entry.name).is_ok() {
-                    if lock.write(&mut dir_info).is_err() {
-                        break;
-                    }
+                if dir_info.set_name(&entry.name).is_ok() && lock.write(&mut dir_info).is_err() {
+                    break;
                 }
             }
         }
@@ -593,22 +697,19 @@ impl FileSystemContext for WinFspAdapter {
         if self.read_only {
             return Err(nt_err(STATUS_MEDIA_WRITE_PROTECTED));
         }
-        let old_comps = context
-            .components
-            .read()
-            .map(|c| c.clone())
-            .unwrap_or_else(|_| split_win_path(file_name));
+        // With `case_sensitive_search(true)`, WinFsp passes exact-case `file_name`.
+        let old_comps = split_win_path(file_name);
         let new_comps = split_win_path(new_file_name);
         let (old_parent, old_name) = self.resolve_parent(&old_comps)?;
         let (new_parent, new_name) = self.resolve_parent(&new_comps)?;
 
-        if !replace_if_exists
-            && self
-                .runtime
-                .block_on(self.virtual_fs.lookup(new_parent, &new_name))
-                .is_ok()
-        {
-            return Err(nt_err(STATUS_OBJECT_NAME_COLLISION));
+        if let Ok(target_attr) = self.runtime.block_on(self.virtual_fs.lookup(new_parent, &new_name)) {
+            if target_attr.kind == InodeKind::Directory {
+                return Err(nt_err(STATUS_ACCESS_DENIED));
+            }
+            if !replace_if_exists {
+                return Err(nt_err(STATUS_OBJECT_NAME_COLLISION));
+            }
         }
 
         self.runtime
@@ -620,6 +721,7 @@ impl FileSystemContext for WinFspAdapter {
                 !replace_if_exists,
             ))
             .map_err(errno_to_fsp)?;
+        context.parent_ino.store(new_parent, Ordering::Release);
         if let Ok(mut guard) = context.components.write() {
             *guard = new_comps;
         }
@@ -648,23 +750,24 @@ impl FileSystemContext for WinFspAdapter {
                 return Err(nt_err(STATUS_DIRECTORY_NOT_EMPTY));
             }
         }
-        context.delete_on_close.store(delete_file, Ordering::Release);
         Ok(())
     }
 
     fn cleanup(&self, context: &Self::FileContext, file_name: Option<&U16CStr>, flags: u32) {
-        if !context.is_dir && context.writable.load(Ordering::Acquire) {
-            let fh_opt = *context.fh.lock().expect("fh mutex poisoned");
-            if let Some(fh) = fh_opt {
-                if let Err(e) = self.runtime.block_on(self.virtual_fs.flush(context.ino, fh, None)) {
-                    warn!("winfsp cleanup flush failed for ino={}: errno={}", context.ino, e);
+        if !context.is_dir {
+            let guard = context.fh.read().expect("fh rwlock poisoned");
+            if let Some(h) = *guard {
+                if h.writable {
+                    if let Err(e) = self.runtime.block_on(self.virtual_fs.flush(context.ino, h.fh, None)) {
+                        warn!("winfsp cleanup flush failed for ino={}: errno={}", context.ino, e);
+                    }
                 }
             }
         }
 
-        if FspCleanupFlags::FspCleanupDelete.is_flagged(flags)
-            || context.delete_on_close.load(Ordering::Acquire)
-        {
+        // Delete ONLY when WinFsp sets `FspCleanupDelete` (guaranteed to fire only on the
+        // final handle when delete-on-close has not been cancelled).
+        if FspCleanupFlags::FspCleanupDelete.is_flagged(flags) {
             let comps = file_name
                 .map(split_win_path)
                 .unwrap_or_else(|| context.components.read().map(|c| c.clone()).unwrap_or_default());
@@ -682,8 +785,8 @@ impl FileSystemContext for WinFspAdapter {
     }
 
     fn close(&self, context: Self::FileContext) {
-        if let Some(fh) = context.fh.lock().expect("fh mutex poisoned").take() {
-            if let Err(e) = self.runtime.block_on(self.virtual_fs.release(fh)) {
+        if let Some(h) = context.fh.write().expect("fh rwlock poisoned").take() {
+            if let Err(e) = self.runtime.block_on(self.virtual_fs.release(h.fh)) {
                 warn!("winfsp close release failed for ino={}: errno={}", context.ino, e);
             }
         }
@@ -706,7 +809,32 @@ fn normalize_winfsp_mount_point(mount_point: &std::path::Path) -> String {
     }
 }
 
-/// Mount a [`VirtualFs`] on Windows using WinFsp and block until Ctrl+C / termination.
+/// Spawn a lightweight waiter thread on a Windows Named Event so detached processes
+/// (without a console) can be signaled to flush dirty writes and unmount cleanly.
+fn spawn_named_stop_event_listener(
+    event_name: String,
+    shutdown_pair: Arc<(Mutex<bool>, Condvar)>,
+    vfs_shutdown: Arc<VirtualFs>,
+) -> Option<HANDLE> {
+    let wide_name = HSTRING::from(&event_name);
+    let handle = unsafe { CreateEventW(None, true, false, &wide_name) }.ok()?;
+    let raw_handle = handle.0 as usize;
+    std::thread::spawn(move || {
+        let h = HANDLE(raw_handle as *mut c_void);
+        unsafe {
+            let _ = WaitForSingleObject(h, INFINITE);
+        }
+        vfs_shutdown.signal_shutting_down();
+        let (lock, cvar) = &*shutdown_pair;
+        if let Ok(mut done) = lock.lock() {
+            *done = true;
+            cvar.notify_all();
+        }
+    });
+    Some(handle)
+}
+
+/// Mount a [`VirtualFs`] on Windows using WinFsp and block until Ctrl+C or stop event.
 pub fn mount_winfsp(
     setup: &MountSetup,
     daemon_guard: Option<&mut DaemonGuard>,
@@ -742,13 +870,23 @@ pub fn mount_winfsp(
     host.mount(&mount_str)?;
     host.start()?;
 
-    info!("WinFsp filesystem mounted at {} (read_only={})", mount_str, setup.read_only);
+    let stop_event_name = stop_event_name_for_mount(&mount_str);
+    info!(
+        "WinFsp filesystem mounted at {} (read_only={}, stop_event={})",
+        mount_str, setup.read_only, stop_event_name
+    );
     if let Some(guard) = daemon_guard {
         guard.notify_ready();
     }
 
-    // Wait until Ctrl+C / termination signal.
+    // Wait until Ctrl+C / termination signal or Named Stop Event.
     let shutdown_pair = Arc::new((Mutex::new(false), Condvar::new()));
+    let stop_event_handle = spawn_named_stop_event_listener(
+        stop_event_name,
+        shutdown_pair.clone(),
+        setup.virtual_fs.clone(),
+    );
+
     let pair_clone = shutdown_pair.clone();
     let vfs_shutdown = setup.virtual_fs.clone();
     let _ = ctrlc::set_handler(move || {
@@ -770,6 +908,11 @@ pub fn mount_winfsp(
     host.unmount();
     host.stop();
     setup.virtual_fs.shutdown();
+    if let Some(h) = stop_event_handle {
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+    }
     Ok(())
 }
 
@@ -795,6 +938,20 @@ mod tests {
         assert_eq!(normalize_winfsp_mount_point(Path::new("w:")), "W:");
         assert_eq!(normalize_winfsp_mount_point(Path::new(r"w:\")), "W:");
         assert_eq!(normalize_winfsp_mount_point(Path::new(r"C:\mnt\acc\")), r"C:\mnt\acc");
+    }
+
+    #[test]
+    fn resolve_symlink_components_handles_relative_and_absolute_targets() {
+        let base = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(resolve_symlink_components(&base, "../c/file.txt"), vec!["a", "c", "file.txt"]);
+        assert_eq!(resolve_symlink_components(&base, "/root/file.txt"), vec!["root", "file.txt"]);
+        assert_eq!(resolve_symlink_components(&base, "./same.txt"), vec!["a", "b", "same.txt"]);
+    }
+
+    #[test]
+    fn stop_event_name_is_deterministic_for_drives() {
+        assert_eq!(stop_event_name_for_mount("W:"), "Local\\hf_mount_winfsp_W_stop");
+        assert_eq!(stop_event_name_for_mount("w:\\"), "Local\\hf_mount_winfsp_W_stop");
     }
 
     #[test]
