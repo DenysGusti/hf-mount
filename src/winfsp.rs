@@ -4,10 +4,11 @@
 //! avoiding Windows Client for NFS (`NfsClnt`/`NfsRdr`), port 111, Scheduled
 //! Tasks, and cross-session drive-mapping hacks.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tracing::{info, warn};
 use windows::Win32::Foundation::{
@@ -22,7 +23,9 @@ use windows::Win32::Storage::FileSystem::{
     FILE_WRITE_DATA,
 };
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
-use windows::Win32::System::Threading::{CreateEventW, INFINITE, ResetEvent, WaitForSingleObject};
+use windows::Win32::System::Threading::{
+    CreateEventW, INFINITE, ResetEvent, SetEvent, WaitForSingleObject,
+};
 use windows::core::{BOOL, HSTRING};
 use winfsp::constants::FspCleanupFlags;
 use winfsp::filesystem::{
@@ -204,10 +207,14 @@ pub struct WinFspAdapter {
     virtual_fs: Arc<VirtualFs>,
     read_only: bool,
     advanced_writes: bool,
+    metadata_ttl: Duration,
     volume_label: String,
     /// Serializes `write_to_eof` (`getattr` + `write`) across concurrent handles so
     /// simultaneous appends never compute the same EOF offset and overwrite each other.
     append_lock: Mutex<()>,
+    /// Per-directory lowercase -> actual-name index for O(1) case-insensitive lookups
+    /// without rescanning `readdir()` on every missing-file probe or `create()`.
+    dir_case_index: RwLock<HashMap<u64, (Instant, HashMap<String, String>)>>,
 }
 
 impl WinFspAdapter {
@@ -216,6 +223,7 @@ impl WinFspAdapter {
         virtual_fs: Arc<VirtualFs>,
         read_only: bool,
         advanced_writes: bool,
+        metadata_ttl: Duration,
         volume_label: String,
     ) -> Self {
         Self {
@@ -223,9 +231,51 @@ impl WinFspAdapter {
             virtual_fs,
             read_only,
             advanced_writes,
+            metadata_ttl,
             volume_label,
             append_lock: Mutex::new(()),
+            dir_case_index: RwLock::new(HashMap::new()),
         }
+    }
+
+    fn record_dir_entry(&self, parent: u64, name: &str) {
+        if let Ok(mut map) = self.dir_case_index.write()
+            && let Some((_, entries)) = map.get_mut(&parent)
+        {
+            entries.insert(name.to_lowercase(), name.to_string());
+        }
+    }
+
+    fn remove_dir_entry(&self, parent: u64, name: &str) {
+        if let Ok(mut map) = self.dir_case_index.write()
+            && let Some((_, entries)) = map.get_mut(&parent)
+        {
+            entries.remove(&name.to_lowercase());
+        }
+    }
+
+    fn lookup_case_index(&self, parent: u64, needle_lower: &str) -> std::result::Result<Option<String>, i32> {
+        let now = Instant::now();
+        {
+            if let Ok(map) = self.dir_case_index.read()
+                && let Some((fetched_at, entries)) = map.get(&parent)
+                && now.duration_since(*fetched_at) <= self.metadata_ttl
+            {
+                return Ok(entries.get(needle_lower).cloned());
+            }
+        }
+        let dir_entries = self.runtime.block_on(self.virtual_fs.readdir(parent))?;
+        let mut index = HashMap::with_capacity(dir_entries.len());
+        for entry in dir_entries {
+            if entry.name != "." && entry.name != ".." {
+                index.insert(entry.name.to_lowercase(), entry.name);
+            }
+        }
+        let found = index.get(needle_lower).cloned();
+        if let Ok(mut map) = self.dir_case_index.write() {
+            map.insert(parent, (Instant::now(), index));
+        }
+        Ok(found)
     }
 
     /// Return the canonical path components of `ino` from `VirtualFs` (used to resolve
@@ -245,18 +295,25 @@ impl WinFspAdapter {
             .unwrap_or_default()
     }
 
-    /// Case-insensitive component lookup: tries exact match first (O(1)), then falls back to
-    /// scanning `readdir(parent)` for a case-insensitive match and returns `(actual_name, attr)`.
+    /// Case-insensitive component lookup: tries exact match first (O(1)), then checks the
+    /// cached per-directory lowercase index (O(1) amortized) and returns `(actual_name, attr)`.
     fn lookup_component(&self, parent: u64, name: &str) -> std::result::Result<(String, VirtualFsAttr), i32> {
         match self.runtime.block_on(self.virtual_fs.lookup(parent, name)) {
-            Ok(attr) => Ok((name.to_string(), attr)),
+            Ok(attr) => {
+                self.record_dir_entry(parent, name);
+                Ok((name.to_string(), attr))
+            }
             Err(libc::ENOENT) => {
-                let entries = self.runtime.block_on(self.virtual_fs.readdir(parent))?;
                 let needle = name.to_lowercase();
-                for entry in entries {
-                    if entry.name != "." && entry.name != ".." && entry.name.to_lowercase() == needle {
-                        let attr = self.runtime.block_on(self.virtual_fs.lookup(parent, &entry.name))?;
-                        return Ok((entry.name, attr));
+                if let Some(actual_name) = self.lookup_case_index(parent, &needle)? {
+                    if actual_name != name {
+                        match self.runtime.block_on(self.virtual_fs.lookup(parent, &actual_name)) {
+                            Ok(attr) => return Ok((actual_name, attr)),
+                            Err(libc::ENOENT) => {
+                                self.remove_dir_entry(parent, &actual_name);
+                            }
+                            Err(e) => return Err(e),
+                        }
                     }
                 }
                 Err(libc::ENOENT)
@@ -490,6 +547,7 @@ impl FileSystemContext for WinFspAdapter {
                 .runtime
                 .block_on(self.virtual_fs.mkdir(parent_ino, &leaf, 0o755, uid, gid))
                 .map_err(errno_to_fsp)?;
+            self.record_dir_entry(parent_ino, &leaf);
             fill_file_info(file_info.as_mut(), &attr, self.read_only);
             Ok(WinFspFileContext {
                 ino: attr.ino,
@@ -505,6 +563,7 @@ impl FileSystemContext for WinFspAdapter {
                 .runtime
                 .block_on(self.virtual_fs.create(parent_ino, &leaf, 0o644, uid, gid, None))
                 .map_err(errno_to_fsp)?;
+            self.record_dir_entry(parent_ino, &leaf);
             fill_file_info(file_info.as_mut(), &attr, self.read_only);
             Ok(WinFspFileContext {
                 ino: attr.ino,
@@ -823,6 +882,8 @@ impl FileSystemContext for WinFspAdapter {
                 warn!("winfsp rename cleanup of replaced case variant '{}' failed: errno={}", existing_name, e);
             }
         }
+        self.remove_dir_entry(old_parent, &old_name);
+        self.record_dir_entry(new_parent, &new_name);
         context.parent_ino.store(new_parent, Ordering::Release);
         if let Ok(mut guard) = context.components.write() {
             *guard = new_comps;
@@ -888,6 +949,8 @@ impl FileSystemContext for WinFspAdapter {
                 };
                 if let Err(e) = res {
                     warn!("winfsp cleanup delete ino={} failed: errno={}", context.ino, e);
+                } else {
+                    self.remove_dir_entry(parent_ino, &leaf);
                 }
             }
         }
@@ -903,12 +966,12 @@ impl FileSystemContext for WinFspAdapter {
 }
 
 /// Normalize a Windows mount point for WinFsp (e.g. `W:\` -> `W:`).
+/// Only `X:` or `X:\` is treated as a drive letter; a bare single-letter folder name like `x`
+/// is kept as a relative folder path.
 fn normalize_winfsp_mount_point(mount_point: &std::path::Path) -> String {
     let s = mount_point.to_string_lossy();
     let trimmed = s.trim().trim_end_matches(['\\', '/']);
-    if trimmed.len() == 1 && trimmed.as_bytes()[0].is_ascii_alphabetic() {
-        format!("{}:", trimmed.to_ascii_uppercase())
-    } else if trimmed.len() == 2
+    if trimmed.len() == 2
         && trimmed.as_bytes()[0].is_ascii_alphabetic()
         && trimmed.as_bytes()[1] == b':'
     {
@@ -924,7 +987,7 @@ fn spawn_named_stop_event_listener(
     event_name: String,
     shutdown_pair: Arc<(Mutex<bool>, Condvar)>,
     vfs_shutdown: Arc<VirtualFs>,
-) -> std::result::Result<HANDLE, Box<dyn std::error::Error>> {
+) -> std::result::Result<(HANDLE, std::thread::JoinHandle<()>), Box<dyn std::error::Error>> {
     let wide_name = HSTRING::from(&event_name);
     // Auto-reset event (`bManualReset = false`) + explicit `ResetEvent` so a new mount on the
     // same drive letter never inherits a stale signaled state from a previous stop.
@@ -933,7 +996,7 @@ fn spawn_named_stop_event_listener(
         let _ = ResetEvent(handle);
     }
     let raw_handle = handle.0 as usize;
-    std::thread::spawn(move || {
+    let join_handle = std::thread::spawn(move || {
         let h = HANDLE(raw_handle as *mut c_void);
         unsafe {
             let _ = WaitForSingleObject(h, INFINITE);
@@ -945,7 +1008,7 @@ fn spawn_named_stop_event_listener(
             cvar.notify_all();
         }
     });
-    Ok(handle)
+    Ok((handle, join_handle))
 }
 
 struct ConsoleShutdownState {
@@ -1026,7 +1089,7 @@ pub fn mount_winfsp(
         .case_preserved_names(true)
         .unicode_on_disk(true)
         .persistent_acls(false)
-        .post_cleanup_when_modified_only(true)
+        .post_cleanup_when_modified_only(false)
         .file_info_timeout(setup.metadata_ttl_ms.min(u32::MAX as u64) as u32)
         .filesystem_name(FS_NAME);
 
@@ -1035,12 +1098,40 @@ pub fn mount_winfsp(
         setup.virtual_fs.clone(),
         setup.read_only,
         setup.advanced_writes,
+        setup.metadata_ttl,
         volume_label,
     );
 
-    let mut host: FileSystemHost<WinFspAdapter, FineGuard> = FileSystemHost::new(volume_params, adapter)?;
-    host.mount(&mount_str)?;
-    host.start()?;
+    let cleanup_console_handler = || {
+        unsafe {
+            let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), false);
+        }
+        if let Some(slot) = CONSOLE_SHUTDOWN.get()
+            && let Ok(mut guard) = slot.lock()
+        {
+            *guard = None;
+        }
+    };
+
+    let mut host: FileSystemHost<WinFspAdapter, FineGuard> = match FileSystemHost::new(volume_params, adapter) {
+        Ok(h) => h,
+        Err(e) => {
+            cleanup_console_handler();
+            setup.virtual_fs.shutdown();
+            return Err(e.into());
+        }
+    };
+    if let Err(e) = host.mount(&mount_str) {
+        cleanup_console_handler();
+        setup.virtual_fs.shutdown();
+        return Err(e.into());
+    }
+    if let Err(e) = host.start() {
+        host.unmount();
+        cleanup_console_handler();
+        setup.virtual_fs.shutdown();
+        return Err(e.into());
+    }
 
     // Create & reset the Named Stop Event AFTER host.start() succeeds (so callers can use it
     // as a readiness signal) and BEFORE notify_ready() (so an immediate stop is never lost).
@@ -1049,15 +1140,16 @@ pub fn mount_winfsp(
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| stop_event_name_for_mount(&mount_str));
-    let stop_event_handle = match spawn_named_stop_event_listener(
+    let (stop_event_handle, stop_listener_thread) = match spawn_named_stop_event_listener(
         stop_event_name.clone(),
         shutdown_pair.clone(),
         setup.virtual_fs.clone(),
     ) {
-        Ok(h) => h,
+        Ok(pair) => pair,
         Err(e) => {
             host.unmount();
             host.stop();
+            cleanup_console_handler();
             setup.virtual_fs.shutdown();
             return Err(e);
         }
@@ -1085,14 +1177,15 @@ pub fn mount_winfsp(
         *finished = true;
         shutdown_done_pair.1.notify_all();
     }
+    cleanup_console_handler();
+    // Wake the stop-event listener thread (in case shutdown came from Ctrl+C), join it,
+    // and only then close the Win32 event handle.
     unsafe {
-        let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), false);
-        let _ = CloseHandle(stop_event_handle);
+        let _ = SetEvent(stop_event_handle);
     }
-    if let Some(slot) = CONSOLE_SHUTDOWN.get()
-        && let Ok(mut guard) = slot.lock()
-    {
-        *guard = None;
+    let _ = stop_listener_thread.join();
+    unsafe {
+        let _ = CloseHandle(stop_event_handle);
     }
     Ok(())
 }
@@ -1115,7 +1208,7 @@ mod tests {
 
     #[test]
     fn normalize_mount_point_formats_drive_letters_and_paths() {
-        assert_eq!(normalize_winfsp_mount_point(Path::new("w")), "W:");
+        assert_eq!(normalize_winfsp_mount_point(Path::new("x")), "x");
         assert_eq!(normalize_winfsp_mount_point(Path::new("w:")), "W:");
         assert_eq!(normalize_winfsp_mount_point(Path::new(r"w:\")), "W:");
         assert_eq!(normalize_winfsp_mount_point(Path::new(r"C:\mnt\acc\")), r"C:\mnt\acc");
