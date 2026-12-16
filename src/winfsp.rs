@@ -6,7 +6,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tracing::{info, warn};
@@ -21,8 +21,9 @@ use windows::Win32::Storage::FileSystem::{
     FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
     FILE_WRITE_DATA,
 };
+use windows::Win32::System::Console::SetConsoleCtrlHandler;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, ResetEvent, WaitForSingleObject};
-use windows::core::HSTRING;
+use windows::core::{BOOL, HSTRING};
 use winfsp::constants::FspCleanupFlags;
 use winfsp::filesystem::{
     DirBuffer, DirInfo, DirMarker, FileInfo, FileSecurity, FileSystemContext, OpenFileInfo,
@@ -476,6 +477,11 @@ impl FileSystemContext for WinFspAdapter {
         }
         let comps = split_win_path(file_name);
         let (parent_ino, leaf) = self.resolve_parent(&comps)?;
+        // Enforce case-insensitive uniqueness so creating `Data` next to `data` does not
+        // produce duplicate entries that Windows cannot distinguish.
+        if self.lookup_component(parent_ino, &leaf).is_ok() {
+            return Err(nt_err(STATUS_OBJECT_NAME_COLLISION));
+        }
         let uid = self.virtual_fs.default_uid();
         let gid = self.virtual_fs.default_gid();
 
@@ -777,12 +783,15 @@ impl FileSystemContext for WinFspAdapter {
         let old_comps = split_win_path(file_name);
         let new_comps = split_win_path(new_file_name);
         let (old_parent, old_name_raw) = self.resolve_parent(&old_comps)?;
-        let (old_name, _) = self.lookup_component(old_parent, &old_name_raw).map_err(errno_to_fsp)?;
+        let (old_name, old_attr) = self.lookup_component(old_parent, &old_name_raw).map_err(errno_to_fsp)?;
         let (new_parent, new_name) = self.resolve_parent(&new_comps)?;
 
         let mut same_entry_case_rename = false;
+        let mut old_case_variant_to_remove: Option<String> = None;
         if let Ok((existing_name, target_attr)) = self.lookup_component(new_parent, &new_name) {
-            if target_attr.ino == context.ino && old_parent == new_parent {
+            // Compare against `old_attr.ino` (the entry's own inode, including symlinks)
+            // rather than `context.ino` (which may be a symlink target's inode).
+            if target_attr.ino == old_attr.ino && old_parent == new_parent {
                 same_entry_case_rename = true;
             } else {
                 if target_attr.kind == InodeKind::Directory {
@@ -791,9 +800,10 @@ impl FileSystemContext for WinFspAdapter {
                 if !replace_if_exists {
                     return Err(nt_err(STATUS_OBJECT_NAME_COLLISION));
                 }
-                // If replacing an existing file that differs only in case, remove it or rename over its exact name.
+                // Defer removing a different-case existing target until AFTER `rename` succeeds
+                // so a failed rename never deletes the file it was supposed to replace.
                 if existing_name != new_name {
-                    let _ = self.runtime.block_on(self.virtual_fs.unlink(new_parent, &existing_name));
+                    old_case_variant_to_remove = Some(existing_name);
                 }
             }
         }
@@ -807,6 +817,12 @@ impl FileSystemContext for WinFspAdapter {
                 !replace_if_exists && !same_entry_case_rename,
             ))
             .map_err(errno_to_fsp)?;
+
+        if let Some(existing_name) = old_case_variant_to_remove {
+            if let Err(e) = self.runtime.block_on(self.virtual_fs.unlink(new_parent, &existing_name)) {
+                warn!("winfsp rename cleanup of replaced case variant '{}' failed: errno={}", existing_name, e);
+            }
+        }
         context.parent_ino.store(new_parent, Ordering::Release);
         if let Ok(mut guard) = context.components.write() {
             *guard = new_comps;
@@ -932,6 +948,50 @@ fn spawn_named_stop_event_listener(
     Ok(handle)
 }
 
+struct ConsoleShutdownState {
+    shutdown_pair: Arc<(Mutex<bool>, Condvar)>,
+    shutdown_done_pair: Arc<(Mutex<bool>, Condvar)>,
+    vfs_shutdown: Arc<VirtualFs>,
+}
+
+static CONSOLE_SHUTDOWN: OnceLock<Mutex<Option<ConsoleShutdownState>>> = OnceLock::new();
+
+/// Direct Win32 `SetConsoleCtrlHandler` callback that blocks inline until the main thread
+/// finishes unmounting and flushing pending writes (up to 15 s), so console close, logoff,
+/// and system shutdown do not terminate the process mid-flush.
+unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> BOOL {
+    let state = CONSOLE_SHUTDOWN
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|g| g.as_ref().map(|s| (s.shutdown_pair.clone(), s.shutdown_done_pair.clone(), s.vfs_shutdown.clone())));
+    if let Some((shutdown_pair, shutdown_done_pair, vfs_shutdown)) = state {
+        vfs_shutdown.signal_shutting_down();
+        if let Ok(mut stop) = shutdown_pair.0.lock() {
+            *stop = true;
+            shutdown_pair.1.notify_all();
+        }
+        if let Ok(mut finished) = shutdown_done_pair.0.lock() {
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            while !*finished {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match shutdown_done_pair.1.wait_timeout(finished, remaining) {
+                    Ok((guard, timeout_res)) => {
+                        finished = guard;
+                        if timeout_res.timed_out() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+    BOOL(1)
+}
+
 /// Mount a [`VirtualFs`] on Windows using WinFsp and block until Ctrl+C or stop event.
 pub fn mount_winfsp(
     setup: &MountSetup,
@@ -946,39 +1006,16 @@ pub fn mount_winfsp(
 
     let shutdown_pair = Arc::new((Mutex::new(false), Condvar::new()));
     let shutdown_done_pair = Arc::new((Mutex::new(false), Condvar::new()));
-    let pair_clone = shutdown_pair.clone();
-    let done_clone = shutdown_done_pair.clone();
-    let vfs_shutdown = setup.virtual_fs.clone();
-    ctrlc::set_handler(move || {
-        vfs_shutdown.signal_shutting_down();
-        let (lock, cvar) = &*pair_clone;
-        if let Ok(mut stop) = lock.lock() {
-            *stop = true;
-            cvar.notify_all();
-        }
-        // Wait up to 15s for the main thread to unmount and flush pending writes before
-        // returning to the Windows console control handler (prevents abrupt termination on
-        // console close / logoff / shutdown).
-        let (dlock, dcvar) = &*done_clone;
-        if let Ok(mut finished) = dlock.lock() {
-            let deadline = std::time::Instant::now() + Duration::from_secs(15);
-            while !*finished {
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                let (guard, timeout_res) = match dcvar.wait_timeout(finished, remaining) {
-                    Ok(v) => v,
-                    Err(_) => break,
-                };
-                finished = guard;
-                if timeout_res.timed_out() {
-                    break;
-                }
-            }
-        }
-    })
-    .map_err(|e| format!("Failed to install Ctrl+C handler: {e}"))?;
+    let slot = CONSOLE_SHUTDOWN.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(ConsoleShutdownState {
+            shutdown_pair: shutdown_pair.clone(),
+            shutdown_done_pair: shutdown_done_pair.clone(),
+            vfs_shutdown: setup.virtual_fs.clone(),
+        });
+    }
+    unsafe { SetConsoleCtrlHandler(Some(console_ctrl_handler), true) }
+        .map_err(|e| format!("Failed to install Windows console control handler: {e}"))?;
 
     let mut volume_params = VolumeParams::new();
     volume_params
@@ -1049,7 +1086,13 @@ pub fn mount_winfsp(
         shutdown_done_pair.1.notify_all();
     }
     unsafe {
+        let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), false);
         let _ = CloseHandle(stop_event_handle);
+    }
+    if let Some(slot) = CONSOLE_SHUTDOWN.get()
+        && let Ok(mut guard) = slot.lock()
+    {
+        *guard = None;
     }
     Ok(())
 }

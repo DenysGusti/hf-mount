@@ -718,11 +718,18 @@ pub fn build_with_runtime(
 
     // Ignore AlreadyExists: the directory may already exist from a previous
     // (possibly stale) mount. FUSE/NFS will fail at mount time if it's actually busy.
-    // On Windows WinFsp (`!is_nfs`), skip pre-creating the mount point: drive letters
-    // like `W:` cannot be created with create_dir_all, and WinFsp requires folder mount
-    // points to not exist yet.
-    if !(cfg!(windows) && !is_nfs)
-        && let Err(e) = std::fs::create_dir_all(&mount_point)
+    // On Windows WinFsp (`!is_nfs`), skip pre-creating the final mount point (drive letters
+    // like `W:` cannot be created, and WinFsp requires folder mount points to not exist yet),
+    // but still create any missing parent directories for folder mounts like `C:\mnt\acc`.
+    if cfg!(windows) && !is_nfs {
+        if let Some(parent) = mount_point.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(e) = std::fs::create_dir_all(parent)
+            && e.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            panic!("Failed to create parent directory {:?} for mount point {:?}: {e}", parent, mount_point);
+        }
+    } else if let Err(e) = std::fs::create_dir_all(&mount_point)
         && e.kind() != std::io::ErrorKind::AlreadyExists
     {
         panic!("Failed to create mount point {:?}: {e}", mount_point);
