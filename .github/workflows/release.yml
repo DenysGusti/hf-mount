@@ -272,15 +272,25 @@ jobs:
         with:
           key: release-${{ matrix.target }}
 
+      - name: Install WinFsp
+        shell: pwsh
+        run: |
+          curl.exe -fsSL -o "$env:TEMP\winfsp.msi" "https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi"
+          $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList "/i `"$env:TEMP\winfsp.msi`" /qn ADDLOCAL=ALL /norestart"
+          if ($p.ExitCode -ne 0) { throw "WinFsp MSI install failed with exit code $($p.ExitCode)" }
+
       - name: Build
         # No vendored-openssl: native-tls uses Schannel on Windows, no OpenSSL dependency.
-        run: cargo build --release --target ${{ matrix.target }} --no-default-features --features nfs --bin hf-mount-nfs
+        run: |
+          cargo build --release --target ${{ matrix.target }} --no-default-features --features nfs --bin hf-mount-nfs
+          cargo build --release --target ${{ matrix.target }} --no-default-features --features winfsp --bin hf-mount-winfsp
 
       - name: Package
         shell: bash
         run: |
           mkdir -p dist
           cp target/${{ matrix.target }}/release/hf-mount-nfs.exe dist/hf-mount-nfs-${{ matrix.arch }}-windows.exe
+          cp target/${{ matrix.target }}/release/hf-mount-winfsp.exe dist/hf-mount-winfsp-${{ matrix.arch }}-windows.exe
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

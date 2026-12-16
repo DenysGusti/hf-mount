@@ -44,13 +44,21 @@ cap-std = "4"
 default = []
 fuse = ["dep:fuser"]
 nfs = ["dep:nfsserve"]
+winfsp = ["dep:winfsp", "dep:windows"]
 vendored-openssl = ["openssl-sys/vendored"]
 
 # fuser is Unix-only (Linux/macOS FUSE bindings). Gating it as a Unix-target
 # dep means the `fuse` feature is effectively unavailable on Windows; the NFS
-# backend (`hf-mount-nfs`) is the supported path on Windows.
+# or WinFsp backend is used on Windows.
 [target.'cfg(unix)'.dependencies]
 fuser = { version = "0.17", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+winfsp = { version = "0.13", optional = true, default-features = false, features = ["delayload", "system"] }
+windows = { version = "0.61", optional = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Security"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winfsp = { version = "0.13", optional = true, default-features = false, features = ["delayload"] }
 
 [dependencies.openssl-sys]
 version = "0.9"
@@ -65,6 +73,11 @@ required-features = ["fuse"]
 name = "hf-mount-nfs"
 path = "src/bin/hf-mount-nfs.rs"
 required-features = ["nfs"]
+
+[[bin]]
+name = "hf-mount-winfsp"
+path = "src/bin/hf-mount-winfsp.rs"
+required-features = ["winfsp"]
 
 [[bin]]
 name = "hf-mount"

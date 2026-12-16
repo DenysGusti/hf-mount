@@ -22,6 +22,8 @@ pub mod hub_api;
 pub mod metrics;
 #[cfg(feature = "nfs")]
 pub mod nfs;
+#[cfg(all(windows, feature = "winfsp"))]
+pub mod winfsp;
 pub mod overlay;
 pub mod setup;
 pub mod virtual_fs;
