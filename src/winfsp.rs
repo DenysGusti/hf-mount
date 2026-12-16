@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 use windows::Win32::Foundation::{
     CloseHandle, HANDLE, NTSTATUS, STATUS_ACCESS_DENIED, STATUS_DIRECTORY_NOT_EMPTY,
     STATUS_DISK_FULL, STATUS_END_OF_FILE, STATUS_FILE_IS_A_DIRECTORY,
@@ -21,7 +21,7 @@ use windows::Win32::Storage::FileSystem::{
     FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
     FILE_WRITE_DATA,
 };
-use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+use windows::Win32::System::Threading::{CreateEventW, INFINITE, ResetEvent, WaitForSingleObject};
 use windows::core::HSTRING;
 use winfsp::constants::FspCleanupFlags;
 use winfsp::filesystem::{
@@ -184,6 +184,9 @@ pub struct WinFspFileContext {
     ino: u64,
     parent_ino: AtomicU64,
     is_dir: bool,
+    /// True if the opened path's final component is a symlink (so delete uses `unlink`
+    /// on the link itself rather than checking/removing the target directory).
+    is_symlink: bool,
     /// Lazily opened `VirtualFs` file handle guarded by an `RwLock`:
     /// - Shared read lock is held for the entire duration of `read()`, `write()`, and `flush()`
     ///   so the handle can never be released concurrently while another thread is using it.
@@ -364,7 +367,30 @@ impl FileSystemContext for WinFspAdapter {
         file_info: &mut OpenFileInfo,
     ) -> FspResult<Self::FileContext> {
         let comps = split_win_path(file_name);
-        let (parent_ino, attr) = self.resolve_path(&comps)?;
+        let (parent_ino, attr, is_symlink) = if comps.is_empty() {
+            let root = self.virtual_fs.getattr(1).map_err(errno_to_fsp)?;
+            (1, root, false)
+        } else {
+            let (p_ino, leaf) = self.resolve_parent(&comps)?;
+            let entry_attr = self
+                .runtime
+                .block_on(self.virtual_fs.lookup(p_ino, &leaf))
+                .map_err(errno_to_fsp)?;
+            if entry_attr.kind == InodeKind::Symlink {
+                // Keep `is_symlink = true` so `set_delete`/`cleanup` unlink the symlink itself,
+                // while resolving the target for reads/file info when not dangling.
+                let resolved_attr = match self.virtual_fs.readlink(entry_attr.ino) {
+                    Ok(target) => {
+                        let target_comps = resolve_symlink_components(&comps[..comps.len() - 1], &target);
+                        self.resolve_path(&target_comps).map(|(_, a)| a).unwrap_or(entry_attr)
+                    }
+                    Err(_) => entry_attr,
+                };
+                (p_ino, resolved_attr, true)
+            } else {
+                (p_ino, entry_attr, false)
+            }
+        };
         let is_dir = attr.kind == InodeKind::Directory;
 
         if (create_options & FILE_DIRECTORY_FILE) != 0 && !is_dir {
@@ -381,6 +407,7 @@ impl FileSystemContext for WinFspAdapter {
             ino: attr.ino,
             parent_ino: AtomicU64::new(parent_ino),
             is_dir,
+            is_symlink,
             fh: RwLock::new(None),
             components: RwLock::new(comps),
             dir_buffer: DirBuffer::new(),
@@ -417,6 +444,7 @@ impl FileSystemContext for WinFspAdapter {
                 ino: attr.ino,
                 parent_ino: AtomicU64::new(parent_ino),
                 is_dir: true,
+                is_symlink: false,
                 fh: RwLock::new(None),
                 components: RwLock::new(comps),
                 dir_buffer: DirBuffer::new(),
@@ -431,6 +459,7 @@ impl FileSystemContext for WinFspAdapter {
                 ino: attr.ino,
                 parent_ino: AtomicU64::new(parent_ino),
                 is_dir: false,
+                is_symlink: false,
                 fh: RwLock::new(Some(OpenHandle { fh, writable: true })),
                 components: RwLock::new(comps),
                 dir_buffer: DirBuffer::new(),
@@ -740,7 +769,7 @@ impl FileSystemContext for WinFspAdapter {
         if context.ino == 1 {
             return Err(nt_err(STATUS_ACCESS_DENIED));
         }
-        if delete_file && context.is_dir {
+        if delete_file && context.is_dir && !context.is_symlink {
             let entries = self
                 .runtime
                 .block_on(self.virtual_fs.readdir(context.ino))
@@ -754,7 +783,12 @@ impl FileSystemContext for WinFspAdapter {
     }
 
     fn cleanup(&self, context: &Self::FileContext, file_name: Option<&U16CStr>, flags: u32) {
-        if !context.is_dir {
+        // Delete ONLY when WinFsp sets `FspCleanupDelete` (guaranteed to fire only on the
+        // final handle when delete-on-close has not been cancelled).
+        let deleting = FspCleanupFlags::FspCleanupDelete.is_flagged(flags);
+
+        // Skip flushing when the file is being deleted on close (avoids uploading temp files).
+        if !deleting && !context.is_dir {
             let guard = context.fh.read().expect("fh rwlock poisoned");
             if let Some(h) = *guard {
                 if h.writable {
@@ -765,20 +799,18 @@ impl FileSystemContext for WinFspAdapter {
             }
         }
 
-        // Delete ONLY when WinFsp sets `FspCleanupDelete` (guaranteed to fire only on the
-        // final handle when delete-on-close has not been cancelled).
-        if FspCleanupFlags::FspCleanupDelete.is_flagged(flags) {
+        if deleting {
             let comps = file_name
                 .map(split_win_path)
                 .unwrap_or_else(|| context.components.read().map(|c| c.clone()).unwrap_or_default());
             if let Ok((parent_ino, leaf)) = self.resolve_parent(&comps) {
-                let res = if context.is_dir {
+                let res = if context.is_dir && !context.is_symlink {
                     self.runtime.block_on(self.virtual_fs.rmdir(parent_ino, &leaf))
                 } else {
                     self.runtime.block_on(self.virtual_fs.unlink(parent_ino, &leaf))
                 };
                 if let Err(e) = res {
-                    debug!("winfsp cleanup delete ino={} failed: errno={}", context.ino, e);
+                    warn!("winfsp cleanup delete ino={} failed: errno={}", context.ino, e);
                 }
             }
         }
@@ -815,9 +847,14 @@ fn spawn_named_stop_event_listener(
     event_name: String,
     shutdown_pair: Arc<(Mutex<bool>, Condvar)>,
     vfs_shutdown: Arc<VirtualFs>,
-) -> Option<HANDLE> {
+) -> std::result::Result<HANDLE, Box<dyn std::error::Error>> {
     let wide_name = HSTRING::from(&event_name);
-    let handle = unsafe { CreateEventW(None, true, false, &wide_name) }.ok()?;
+    // Auto-reset event (`bManualReset = false`) + explicit `ResetEvent` so a new mount on the
+    // same drive letter never inherits a stale signaled state from a previous stop.
+    let handle = unsafe { CreateEventW(None, false, false, &wide_name) }?;
+    unsafe {
+        let _ = ResetEvent(handle);
+    }
     let raw_handle = handle.0 as usize;
     std::thread::spawn(move || {
         let h = HANDLE(raw_handle as *mut c_void);
@@ -831,7 +868,7 @@ fn spawn_named_stop_event_listener(
             cvar.notify_all();
         }
     });
-    Some(handle)
+    Ok(handle)
 }
 
 /// Mount a [`VirtualFs`] on Windows using WinFsp and block until Ctrl+C or stop event.
@@ -845,6 +882,19 @@ pub fn mount_winfsp(
     let volume_label = std::env::var("HF_MOUNT_VOLUME_LABEL")
         .or_else(|_| std::env::var("ACCLI_VOLUME_LABEL"))
         .unwrap_or_else(|_| FS_NAME.to_string());
+
+    let shutdown_pair = Arc::new((Mutex::new(false), Condvar::new()));
+    let pair_clone = shutdown_pair.clone();
+    let vfs_shutdown = setup.virtual_fs.clone();
+    ctrlc::set_handler(move || {
+        vfs_shutdown.signal_shutting_down();
+        let (lock, cvar) = &*pair_clone;
+        if let Ok(mut done) = lock.lock() {
+            *done = true;
+            cvar.notify_all();
+        }
+    })
+    .map_err(|e| format!("Failed to install Ctrl+C handler: {e}"))?;
 
     let mut volume_params = VolumeParams::new();
     volume_params
@@ -870,7 +920,15 @@ pub fn mount_winfsp(
     host.mount(&mount_str)?;
     host.start()?;
 
+    // Create & reset the Named Stop Event AFTER host.start() succeeds (so callers can use it
+    // as a readiness signal) and BEFORE notify_ready() (so an immediate stop is never lost).
     let stop_event_name = stop_event_name_for_mount(&mount_str);
+    let stop_event_handle = spawn_named_stop_event_listener(
+        stop_event_name.clone(),
+        shutdown_pair.clone(),
+        setup.virtual_fs.clone(),
+    )?;
+
     info!(
         "WinFsp filesystem mounted at {} (read_only={}, stop_event={})",
         mount_str, setup.read_only, stop_event_name
@@ -878,25 +936,6 @@ pub fn mount_winfsp(
     if let Some(guard) = daemon_guard {
         guard.notify_ready();
     }
-
-    // Wait until Ctrl+C / termination signal or Named Stop Event.
-    let shutdown_pair = Arc::new((Mutex::new(false), Condvar::new()));
-    let stop_event_handle = spawn_named_stop_event_listener(
-        stop_event_name,
-        shutdown_pair.clone(),
-        setup.virtual_fs.clone(),
-    );
-
-    let pair_clone = shutdown_pair.clone();
-    let vfs_shutdown = setup.virtual_fs.clone();
-    let _ = ctrlc::set_handler(move || {
-        vfs_shutdown.signal_shutting_down();
-        let (lock, cvar) = &*pair_clone;
-        if let Ok(mut done) = lock.lock() {
-            *done = true;
-            cvar.notify_all();
-        }
-    });
 
     let (lock, cvar) = &*shutdown_pair;
     let mut done = lock.lock().expect("shutdown mutex poisoned");
@@ -908,10 +947,8 @@ pub fn mount_winfsp(
     host.unmount();
     host.stop();
     setup.virtual_fs.shutdown();
-    if let Some(h) = stop_event_handle {
-        unsafe {
-            let _ = CloseHandle(h);
-        }
+    unsafe {
+        let _ = CloseHandle(stop_event_handle);
     }
     Ok(())
 }

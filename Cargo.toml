@@ -57,7 +57,7 @@ fuser = { version = "0.17", optional = true }
 winfsp = { version = "0.13", optional = true, default-features = false, features = ["delayload", "system"] }
 windows = { version = "0.61", optional = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Security", "Win32_System_Threading"] }
 
-[build-dependencies]
+[target.'cfg(windows)'.build-dependencies]
 winfsp = { version = "0.13", optional = true, default-features = false, features = ["delayload"] }
 
 [dependencies.openssl-sys]
