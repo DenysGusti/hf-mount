@@ -201,6 +201,7 @@ pub struct WinFspAdapter {
     runtime: tokio::runtime::Handle,
     virtual_fs: Arc<VirtualFs>,
     read_only: bool,
+    advanced_writes: bool,
     volume_label: String,
     /// Serializes `write_to_eof` (`getattr` + `write`) across concurrent handles so
     /// simultaneous appends never compute the same EOF offset and overwrite each other.
@@ -212,15 +213,34 @@ impl WinFspAdapter {
         runtime: tokio::runtime::Handle,
         virtual_fs: Arc<VirtualFs>,
         read_only: bool,
+        advanced_writes: bool,
         volume_label: String,
     ) -> Self {
         Self {
             runtime,
             virtual_fs,
             read_only,
+            advanced_writes,
             volume_label,
             append_lock: Mutex::new(()),
         }
+    }
+
+    /// Return the canonical path components of `ino` from `VirtualFs` (used to resolve
+    /// relative symlink targets against the real parent directory rather than an aliased path).
+    fn canonical_components(&self, ino: u64) -> Vec<String> {
+        if ino == 1 {
+            return Vec::new();
+        }
+        self.virtual_fs
+            .full_path(ino)
+            .map(|p| {
+                p.split(['/', '\\'])
+                    .filter(|c| !c.is_empty())
+                    .map(|c| c.to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Resolve a path to `(parent_ino, attr)`, following symlinks up to [`MAX_SYMLINK_DEPTH`].
@@ -247,7 +267,8 @@ impl WinFspAdapter {
                             .virtual_fs
                             .readlink(attr.ino)
                             .map_err(errno_to_fsp)?;
-                        let mut resolved = resolve_symlink_components(&components[..idx], &target);
+                        let base = self.canonical_components(parent);
+                        let mut resolved = resolve_symlink_components(&base, &target);
                         resolved.extend_from_slice(&components[idx + 1..]);
                         return self.resolve_path_depth(&resolved, depth + 1);
                     }
@@ -270,6 +291,35 @@ impl WinFspAdapter {
             }
         }
         Err(nt_err(STATUS_OBJECT_NAME_NOT_FOUND))
+    }
+
+    /// Look up `components` without failing on a broken/looping final symlink.
+    /// Returns `(parent_ino, effective_attr, is_symlink)` where `effective_attr` is the
+    /// resolved target's attributes when the symlink resolves cleanly, or the symlink's own
+    /// attributes when dangling/looping (so `get_security_by_name`, `open`, and `del` work).
+    fn lookup_entry(&self, comps: &[String]) -> FspResult<(u64, VirtualFsAttr, bool)> {
+        if comps.is_empty() {
+            let root = self.virtual_fs.getattr(1).map_err(errno_to_fsp)?;
+            return Ok((1, root, false));
+        }
+        let (p_ino, leaf) = self.resolve_parent(comps)?;
+        let entry_attr = self
+            .runtime
+            .block_on(self.virtual_fs.lookup(p_ino, &leaf))
+            .map_err(errno_to_fsp)?;
+        if entry_attr.kind == InodeKind::Symlink {
+            let resolved_attr = match self.virtual_fs.readlink(entry_attr.ino) {
+                Ok(target) => {
+                    let base = self.canonical_components(p_ino);
+                    let target_comps = resolve_symlink_components(&base, &target);
+                    self.resolve_path(&target_comps).map(|(_, a)| a).unwrap_or(entry_attr)
+                }
+                Err(_) => entry_attr,
+            };
+            Ok((p_ino, resolved_attr, true))
+        } else {
+            Ok((p_ino, entry_attr, false))
+        }
     }
 
     /// Resolve the parent directory of a path, returning `(parent_ino, leaf_name)`.
@@ -343,7 +393,7 @@ impl FileSystemContext for WinFspAdapter {
         _reparse_point_resolver: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
     ) -> FspResult<FileSecurity> {
         let comps = split_win_path(file_name);
-        let (_, attr) = self.resolve_path(&comps)?;
+        let (_, attr, _) = self.lookup_entry(&comps)?;
         Ok(FileSecurity {
             reparse: false,
             sz_security_descriptor: 0,
@@ -367,30 +417,7 @@ impl FileSystemContext for WinFspAdapter {
         file_info: &mut OpenFileInfo,
     ) -> FspResult<Self::FileContext> {
         let comps = split_win_path(file_name);
-        let (parent_ino, attr, is_symlink) = if comps.is_empty() {
-            let root = self.virtual_fs.getattr(1).map_err(errno_to_fsp)?;
-            (1, root, false)
-        } else {
-            let (p_ino, leaf) = self.resolve_parent(&comps)?;
-            let entry_attr = self
-                .runtime
-                .block_on(self.virtual_fs.lookup(p_ino, &leaf))
-                .map_err(errno_to_fsp)?;
-            if entry_attr.kind == InodeKind::Symlink {
-                // Keep `is_symlink = true` so `set_delete`/`cleanup` unlink the symlink itself,
-                // while resolving the target for reads/file info when not dangling.
-                let resolved_attr = match self.virtual_fs.readlink(entry_attr.ino) {
-                    Ok(target) => {
-                        let target_comps = resolve_symlink_components(&comps[..comps.len() - 1], &target);
-                        self.resolve_path(&target_comps).map(|(_, a)| a).unwrap_or(entry_attr)
-                    }
-                    Err(_) => entry_attr,
-                };
-                (p_ino, resolved_attr, true)
-            } else {
-                (p_ino, entry_attr, false)
-            }
-        };
+        let (parent_ino, attr, is_symlink) = self.lookup_entry(&comps)?;
         let is_dir = attr.kind == InodeKind::Directory;
 
         if (create_options & FILE_DIRECTORY_FILE) != 0 && !is_dir {
@@ -576,7 +603,10 @@ impl FileSystemContext for WinFspAdapter {
         let Some(ctx) = context else {
             return Ok(());
         };
-        if !ctx.is_dir {
+        // On streaming-write mounts (`!advanced_writes`), VirtualFs::flush commits and closes
+        // the upload, so a mid-write FlushFileBuffers would truncate the file. Defer commit to
+        // `cleanup()` on close unless `advanced_writes` is enabled.
+        if self.advanced_writes && !ctx.is_dir {
             let guard = ctx.fh.read().expect("fh rwlock poisoned");
             if let Some(h) = *guard {
                 if h.writable {
@@ -684,7 +714,7 @@ impl FileSystemContext for WinFspAdapter {
                 .runtime
                 .block_on(self.virtual_fs.readdir(context.ino))
                 .map_err(errno_to_fsp)?;
-            let parent_comps = context.components.read().map(|c| c.clone()).unwrap_or_default();
+            let parent_comps = self.canonical_components(context.ino);
             for entry in entries {
                 if entry.name == "." || entry.name == ".." {
                     continue;
@@ -884,14 +914,37 @@ pub fn mount_winfsp(
         .unwrap_or_else(|_| FS_NAME.to_string());
 
     let shutdown_pair = Arc::new((Mutex::new(false), Condvar::new()));
+    let shutdown_done_pair = Arc::new((Mutex::new(false), Condvar::new()));
     let pair_clone = shutdown_pair.clone();
+    let done_clone = shutdown_done_pair.clone();
     let vfs_shutdown = setup.virtual_fs.clone();
     ctrlc::set_handler(move || {
         vfs_shutdown.signal_shutting_down();
         let (lock, cvar) = &*pair_clone;
-        if let Ok(mut done) = lock.lock() {
-            *done = true;
+        if let Ok(mut stop) = lock.lock() {
+            *stop = true;
             cvar.notify_all();
+        }
+        // Wait up to 15s for the main thread to unmount and flush pending writes before
+        // returning to the Windows console control handler (prevents abrupt termination on
+        // console close / logoff / shutdown).
+        let (dlock, dcvar) = &*done_clone;
+        if let Ok(mut finished) = dlock.lock() {
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            while !*finished {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let (guard, timeout_res) = match dcvar.wait_timeout(finished, remaining) {
+                    Ok(v) => v,
+                    Err(_) => break,
+                };
+                finished = guard;
+                if timeout_res.timed_out() {
+                    break;
+                }
+            }
         }
     })
     .map_err(|e| format!("Failed to install Ctrl+C handler: {e}"))?;
@@ -913,6 +966,7 @@ pub fn mount_winfsp(
         setup.runtime.clone(),
         setup.virtual_fs.clone(),
         setup.read_only,
+        setup.advanced_writes,
         volume_label,
     );
 
@@ -947,6 +1001,10 @@ pub fn mount_winfsp(
     host.unmount();
     host.stop();
     setup.virtual_fs.shutdown();
+    if let Ok(mut finished) = shutdown_done_pair.0.lock() {
+        *finished = true;
+        shutdown_done_pair.1.notify_all();
+    }
     unsafe {
         let _ = CloseHandle(stop_event_handle);
     }

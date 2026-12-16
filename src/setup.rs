@@ -674,7 +674,7 @@ pub fn build_with_runtime(
         window_plans,
     );
 
-    let advanced_writes = options.advanced_writes || options.overlay || (is_nfs && !read_only);
+    let advanced_writes = options.advanced_writes || options.overlay || ((is_nfs || cfg!(windows)) && !read_only);
 
     // A previous FUSE daemon may have died (OOM kill, crash) leaving a dead
     // mount at the mount point: every stat() on it returns ENOTCONN, which
@@ -715,7 +715,11 @@ pub fn build_with_runtime(
 
     // Ignore AlreadyExists: the directory may already exist from a previous
     // (possibly stale) mount. FUSE/NFS will fail at mount time if it's actually busy.
-    if let Err(e) = std::fs::create_dir_all(&mount_point)
+    // On Windows WinFsp (`!is_nfs`), skip pre-creating the mount point: drive letters
+    // like `W:` cannot be created with create_dir_all, and WinFsp requires folder mount
+    // points to not exist yet.
+    if !(cfg!(windows) && !is_nfs)
+        && let Err(e) = std::fs::create_dir_all(&mount_point)
         && e.kind() != std::io::ErrorKind::AlreadyExists
     {
         panic!("Failed to create mount point {:?}: {e}", mount_point);
